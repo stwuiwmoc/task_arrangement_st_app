@@ -314,6 +314,22 @@ def test_add_WillDo_overdue_or_no_deadline_ProjectTasks(tmp_path):
         header.format(waiting="")
         + "#000,常時,5,0,,,True,True,0,True\n",
         encoding="utf-8")
+    # 990008: 待機日が実行日（当日） -> 〆切が未来のみでも対象
+    today_str = today.strftime("%Y-%m-%d")
+    (project_active_dir / "990008.csv").write_text(
+        header.format(waiting=today_str)
+        + f"#000,常時,5,0,,,True,True,0,True\n#001,未来,5,0,{future},,True,True,1,True\n",
+        encoding="utf-8")
+    # 990009: 待機日が実行日より過去 -> 〆切が未来のみでも対象
+    (project_active_dir / "990009.csv").write_text(
+        header.format(waiting=past)
+        + f"#000,常時,5,0,,,True,True,0,True\n#001,未来,5,0,{future},,True,True,1,True\n",
+        encoding="utf-8")
+    # 990010: 待機日が実行日以前でも#000のみ -> 対象外
+    (project_active_dir / "990010.csv").write_text(
+        header.format(waiting=past)
+        + "#000,常時,5,0,,,True,True,0,True\n",
+        encoding="utf-8")
 
     (tmp_path / "data" / "オーダ管理.csv").write_text(
         "TEST-ORDER,PJ,ORD,テスト\n", encoding="utf-8")
@@ -329,7 +345,7 @@ def test_add_WillDo_overdue_or_no_deadline_ProjectTasks(tmp_path):
     try:
         Output_B.add_WillDo_overdue_or_no_deadline_ProjectTasks()
         df = pd.read_csv(willdo_file, encoding="utf-8-sig", dtype=str)
-        assert sorted(df["タスクID"]) == ["990001", "990004"]
+        assert sorted(df["タスクID"]) == ["990001", "990004", "990008", "990009"]
         assert (df["サブID"] == "#000").all()
         assert df["直近〆切"].isna().all()
     finally:
