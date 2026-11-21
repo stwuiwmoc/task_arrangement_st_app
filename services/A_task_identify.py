@@ -339,19 +339,8 @@ def compare_tasks(
             ))
 
         # 待機日の比較
-        today_str = datetime.now().strftime("%Y-%m-%d")
-        if onenote_task.waiting_date == csv_task.waiting_date:
-            if onenote_task.waiting_date and onenote_task.waiting_date <= today_str:
-                # 待機日が今日以前なら待機フラグ自動削除
-                update_actions.append(TaskUpdateAction(
-                    action_type="remove_waiting_flag",
-                    task_id=onenote_task_id,
-                    task_name_csv=csv_task.name,
-                    task_waiting_date_csv=csv_task.waiting_date,
-                ))
-            # 未来日なら何もしない
-        else:
-            # 待機日が異なる場合は更新対象
+        # 待機日が異なる場合のみ更新対象（同じなら日付に関わらず何もしない）
+        if onenote_task.waiting_date != csv_task.waiting_date:
             update_actions.append(TaskUpdateAction(
                 action_type="update_waiting_date",
                 task_id=onenote_task_id,
@@ -435,12 +424,6 @@ def make_df_from_TaskUpdateActions(
                 "csv": action.task_waiting_date_csv,
                 "onenote": action.task_waiting_date_onenote
             }
-        elif action.action_type == "remove_waiting_flag":
-            return {
-                "text": f"「{action.task_id} {action.task_name_csv}」の待機日（{action.task_waiting_date_csv}）が今日以前なので待機フラグを削除します",
-                "csv": "",
-                "onenote": ""
-            }
         elif action.action_type == "create_task":
             return {
                 "text": f"「{action.task_id} {action.task_name_csv}」のcsvファイルを新規作成します。オーダ番号を入力してください",
@@ -483,8 +466,6 @@ def make_df_from_TaskUpdateActions(
             return None  # ユーザー確認待ち
         elif action.action_type == "update_waiting_date":
             return None  # ユーザー確認待ち
-        elif action.action_type == "remove_waiting_flag":
-            return True  # 自動で反映
         elif action.action_type == "create_task":
             return None  # ユーザー確認待ち
         elif action.action_type == "update_task_name":
@@ -587,12 +568,6 @@ def apply_update_actions(update_actions: list[TaskUpdateAction], csv_folder: str
             task_obj.save_to_csv()
             print(f"{task_id} のサブタスク {subtask_id} の {field_name} を更新しました")
 
-    def _remove_waiting_flag_in_csv(task_obj, task_id):
-        """Taskオブジェクトの待機日を削除して保存"""
-        task_obj.waiting_date = None
-        task_obj.save_to_csv()
-        print(f"{task_id} の待機日を削除しました")
-
     def _update_task_name_in_csv(task_obj, new_name, task_id):
         """Taskオブジェクトのタスク名を更新して保存"""
         task_obj.name = new_name
@@ -650,11 +625,6 @@ def apply_update_actions(update_actions: list[TaskUpdateAction], csv_folder: str
             _update_waiting_date_in_csv(
                 task_obj,
                 action.task_waiting_date_onenote,
-                action.task_id)
-
-        elif action.action_type == "remove_waiting_flag":
-            _remove_waiting_flag_in_csv(
-                task_obj,
                 action.task_id)
 
         elif action.action_type == "update_task_name":

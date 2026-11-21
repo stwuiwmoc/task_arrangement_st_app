@@ -88,8 +88,10 @@ def add_WillDo_overdue_or_no_deadline_ProjectTasks() -> pd.DataFrame:
     """既存のWill-doリストを読み込んで、以下のいずれかに該当するActiveなProjectタスク全ての#000を追加する。
     ・未完了サブタスクに、〆切日が実行日より過去のものが一つでもある
     ・#000以外で未完了サブタスクが1件以上あり、いずれにも〆切日が設定されていない
+    ・待機日が実行日以前である（実行日を含む）
+
     サブタスクが#000のみのタスクは、完了/未完了に関わらず対象外とする。
-    待機中かどうかは判定に含めない。直近〆切はNoneとして追加する。
+    直近〆切はNoneとして追加する。
 
     Returns:
         pd.DataFrame: 追加後のWill-doリスト
@@ -119,10 +121,12 @@ def add_WillDo_overdue_or_no_deadline_ProjectTasks() -> pd.DataFrame:
         # 〆切未設定の判定は#000を除く未完了サブタスクが対象
         non_000_incomplete_df = non_000_df[non_000_df["is_incomplete"] == True]
         non_000_deadlines = non_000_incomplete_df["deadline_date"].dropna()
-        # 〆切超過（ISO形式のため文字列比較で可）または〆切未設定のいずれにも該当しなければ対象外
+        # 〆切超過・〆切未設定・待機日到来（ISO形式のため文字列比較で可）のいずれにも該当しなければ対象外
         is_overdue = (deadlines < today_str).any()
         has_no_deadline = (not non_000_incomplete_df.empty) and non_000_deadlines.empty
-        if not (is_overdue or has_no_deadline):
+        is_waiting_date_reached = (
+            task.waiting_date is not None and task.waiting_date <= today_str)
+        if not (is_overdue or has_no_deadline or is_waiting_date_reached):
             continue
 
         # サブタスクID #000 を直近〆切=Noneで追加（存在しない場合はID_to_WillDoEntryがValueError）
@@ -594,10 +598,11 @@ def add_WillDo_Tasks(WillDo_df: pd.DataFrame, Tasks_dict: Dict[str, Task_def.Tas
     Returns:
         pd.DataFrame: Will-doエントリを含むDataFrame
     """
+    today_str = Task_def.get_ESS_dt().strftime('%Y-%m-%d')
 
     for task in Tasks_dict.values():
-        # 待機日が設定されている場合はスキップ
-        if task.waiting_date is not None:
+        # 待機日が実行日より未来の場合はスキップ（実行日以前なら待機終了）
+        if task.waiting_date is not None and task.waiting_date > today_str:
             continue
         # 未完了かつ最もsort_indexが小さいサブタスクを抽出
         incomplete_subtasks_df = task.sub_tasks[task.sub_tasks["is_incomplete"] == True]
