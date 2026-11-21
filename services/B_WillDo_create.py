@@ -598,10 +598,11 @@ def add_WillDo_Tasks(WillDo_df: pd.DataFrame, Tasks_dict: Dict[str, Task_def.Tas
     Returns:
         pd.DataFrame: Will-doエントリを含むDataFrame
     """
+    today_str = Task_def.get_ESS_dt().strftime('%Y-%m-%d')
 
     for task in Tasks_dict.values():
-        # 待機日が設定されている場合はスキップ
-        if task.waiting_date is not None:
+        # 待機日が実行日より未来の場合はスキップ（実行日以前なら待機終了）
+        if task.waiting_date is not None and task.waiting_date > today_str:
             continue
         # 未完了かつ最もsort_indexが小さいサブタスクを抽出
         incomplete_subtasks_df = task.sub_tasks[task.sub_tasks["is_incomplete"] == True]
