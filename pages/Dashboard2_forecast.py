@@ -517,41 +517,42 @@ def render_load_kpi(total_df: pd.DataFrame, whatif_total_df: pd.DataFrame = None
         whatif_total_df (pd.DataFrame, optional): What-if適用後の日次合計DataFrame
     """
 
-    def _calc_kpi(df: pd.DataFrame) -> tuple[int, float, float]:
+    def _calc_kpi(df: pd.DataFrame) -> tuple[int, int, int, int, int]:
         business_df = df[df["稼働可能(分)"] > 0]
         exceed_days = int((business_df["超過(分)"] > 0).sum())
-        max_exceed_hour = (
-            float(business_df["超過(分)"].max() / 60) if not business_df.empty else 0.0
+        max_exceed = (
+            float(business_df["超過(分)"].max()) if not business_df.empty else 0.0
         )
+        max_exceed_hour, max_exceed_minutes = divmod(round(max_exceed), 60)
+        mean_hour, mean_minutes = divmod(round(business_df["負荷(分)"].mean()), 60)
 
-        if business_df.empty or business_df["稼働可能(分)"].sum() == 0:
-            utilization = 0.0
-        else:
-            utilization = float(
-                business_df["負荷(分)"].sum() / business_df["稼働可能(分)"].sum() * 100
-            )
+        return exceed_days, max_exceed_hour, max_exceed_minutes, mean_hour, mean_minutes
 
-        return exceed_days, max_exceed_hour, utilization
-
-    base_exceed, base_max, base_util = _calc_kpi(total_df)
+    base_exceed, base_max_hour, base_max_minutes, base_mean_hour, base_mean_minutes = _calc_kpi(total_df)
 
     c1, c2, c3 = st.columns(3)
 
     if whatif_total_df is not None and not whatif_total_df.empty:
-        wi_exceed, wi_max, wi_util = _calc_kpi(whatif_total_df)
+        wi_exceed, wi_max_hour, wi_max_minutes, wi_mean_hour, wi_mean_minutes = _calc_kpi(whatif_total_df)
         c1.metric(
-            "超過日数", f"{wi_exceed} 日", delta=f"{wi_exceed - base_exceed:+d} 日"
+            "超過日数",
+            f"{wi_exceed} 日",
+            delta=f"{wi_exceed - base_exceed:+d} 日"
         )
         c2.metric(
-            "最大超過", f"{wi_max:.2f} h", delta=f"{wi_max - base_max:+.2f} h"
+            "最大超過",
+            f"{wi_max_hour}h{wi_max_minutes:02d}m",
+            delta=f"{wi_max_hour - base_max_hour:+d}h{wi_max_minutes - base_max_minutes:02d}m"
         )
         c3.metric(
-            "平均稼働率", f"{wi_util:.1f} %", delta=f"{wi_util - base_util:+.1f} pt"
+            "平均稼働",
+            f"{wi_mean_hour}h{wi_mean_minutes:02d}m",
+            delta=f"{wi_mean_hour - base_mean_hour:+d}h{wi_mean_minutes - base_mean_minutes:02d}m"
         )
     else:
         c1.metric("超過日数", f"{base_exceed} 日")
-        c2.metric("最大超過", f"{base_max:.2f} h")
-        c3.metric("平均稼働率", f"{base_util:.1f} %")
+        c2.metric("最大超過", f"{base_max_hour}h{base_max_minutes:02d}m")
+        c3.metric("平均稼働", f"{base_mean_hour}h{base_mean_minutes:02d}m")
     return
 
 
@@ -566,7 +567,7 @@ def render_whatif_input(today: date):
 
     st.markdown("##### What-if: 新規サブタスクを投入した場合の負荷を試算")
 
-    c1, c2, c3, c4, c5 = st.columns([3, 1, 1.5, 1.5, 1])
+    c1, c2, c3, c4, c5, c6 = st.columns([3, 1, 1.5, 0.3, 1.5, 1], vertical_alignment="center")
 
     with c1:
         new_name = st.text_input(
@@ -588,6 +589,17 @@ def render_whatif_input(today: date):
         )
 
     with c3:
+        new_start = st.date_input(
+            "開始日",
+            value=today + timedelta(days=1),
+            key="whatif_start",
+            label_visibility="collapsed",
+        )
+
+    with c4:
+        st.write("～")
+
+    with c5:
         new_deadline = st.date_input(
             "〆切",
             value=today + timedelta(days=14),
@@ -595,15 +607,7 @@ def render_whatif_input(today: date):
             label_visibility="collapsed",
         )
 
-    with c4:
-        new_start = st.date_input(
-            "開始日",
-            value=today,
-            key="whatif_start",
-            label_visibility="collapsed",
-        )
-
-    with c5:
+    with c6:
         if st.button("追加", key="whatif_add_btn", width="stretch"):
             if not new_name:
                 st.warning("名称は必須です。")

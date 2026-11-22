@@ -24,6 +24,11 @@ KIND_ALLOCATED = "按分"
 KIND_OVERDUE = "〆切超過"
 KIND_DAILY = "デイリー固定"
 
+# デイリータスクの実績平均に使用する履歴件数
+DAILY_ACTUAL_AVERAGE_COUNT = 30
+WEEKLY_ACTUAL_AVERAGE_COUNT = 8
+MONTHLY_ACTUAL_AVERAGE_COUNT = 4
+
 # 〆切超過・デイリー固定レイヤの固定色
 COLOR_OVERDUE = "#F44336"
 COLOR_DAILY = "#9e9e9e"
@@ -417,12 +422,70 @@ def calculate_daily_load(
     return pd.DataFrame(records)
 
 
-def build_daily_fixed_load(start_date: date, end_date: date) -> pd.DataFrame:
-    """デイリータスクの固定日次負荷のDataFrameを作成する
+def _get_daily_task_average_minutes(
+        task: Task_def.Task,
+        frequency_key: str,
+        ) -> float:
+    """
+    デイリータスクの過去実績から将来負荷に使う平均時間を算出する
 
-    デイリータスクは毎朝サブタスクが生成される運用のため未来に展開できない。
-    そのためサブタスクID #000の見込み時間を、
-    ファイル名の頻度識別子(Day/曜日3文字/Mdd) に従って各営業日に割り当てる。
+    #000は実績履歴ではなくテンプレートとして扱う
+    通常サブタスク数が頻度別の基準件数以上なら、
+    サブタスクIDの大きい順に直近N件の実績時間を単純平均する
+    実績時間 = 0のサブタスクも平均対象に含める
+    通常サブタスク数が基準件数未満なら、存在する#001以降のサブタスク全件の実績時間に、
+    #000の見込み時間を実績時間1件相当として含めて平均する
+
+    Args:
+        task (Task_def.Task): 対象のデイリータスク
+        frequency_key (str): ファイル名の頻度識別子(Day/曜日3文字/Mdd)
+
+    Returns:
+        float: 将来負荷に使用する平均時間(分)
+    """
+    if frequency_key == "Day":
+        sample_count = DAILY_ACTUAL_AVERAGE_COUNT
+
+    elif frequency_key in {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"}:
+        sample_count = WEEKLY_ACTUAL_AVERAGE_COUNT
+
+    elif frequency_key.startswith("M") and frequency_key[1:].isdigit():
+        sample_count = MONTHLY_ACTUAL_AVERAGE_COUNT
+
+    else:
+        raise ValueError(f"未対応のデイリータスク頻度識別子です：{frequency_key}")
+
+    # #000の見込み時間を取得
+    row_000 = task.sub_tasks[task.sub_tasks["subtask_id"] == "#000"]
+    if row_000.empty:
+        raise ValueError(f"{task.task_id} にサブタスク #000 が存在しません")
+
+    template_minutes = float(row_000.iloc[0]["estimated_time"])
+
+    # #000以外を過去実績として取得
+    actual_df = task.sub_tasks[task.sub_tasks["subtask_id"] != "#000"].copy()
+
+    # #000以外のサブタスクが存在しない場合は、#000の見込み時間をそのまま返す
+    if actual_df.empty:
+        return template_minutes
+
+    # サブタスク数が基準件数以上かどうかで平均の取り方を変える
+    if len(actual_df) >= sample_count:
+        # サブタスクIDの大きい順に直近N件の実績時間を単純平均
+        target_actual_df = actual_df.sort_values("subtask_id", ascending=False).head(sample_count)
+        return target_actual_df["actual_time"].mean()
+
+    else:
+        # 存在する全件の実績時間に#000の見込み時間を1件相当として含めて平均
+        total_minutes = actual_df["actual_time"].sum() + template_minutes
+        return total_minutes / (len(actual_df) + 1)
+
+
+def build_daily_fixed_load(start_date: date, end_date: date) -> pd.DataFrame:
+    """デイリータスクの実績平均を固定日時負荷として展開する
+    平均する実績の基準件数は冒頭の定数を参照して頻度別に設定する
+
+    履歴数が設定した件数に満たない場合は #000の見込み時間を1件相当として加えた全履歴の平均を使用する
 
     Args:
         start_date (date): 開始日
@@ -435,46 +498,49 @@ def build_daily_fixed_load(start_date: date, end_date: date) -> pd.DataFrame:
     if not os.path.exists(daily_active_dir):
         return pd.DataFrame(columns=["日付", "レイヤ", "種別", "負荷(分)", "タスクID"])
 
-    # 各デイリータスクの頻度識別子と#000見込み時間を取得する
+    # 各デイリータスクの将来負荷を計算
     daily_entries = []
     for fname in os.listdir(daily_active_dir):
         if not fname.endswith(".csv") or len(fname) < 9:
             continue
+
+        frequency_key = fname[2:5]
         try:
             task = Task_def.read_task_csv(os.path.join(daily_active_dir, fname))
-        except Exception:
-            continue
+            actual_average_minutes = _get_daily_task_average_minutes(task, frequency_key)
 
-        row_000 = task.sub_tasks[task.sub_tasks["subtask_id"] == "#000"]
-        if row_000.empty:
+        except (ValueError, TypeError):
             continue
 
         daily_entries.append({
-            "識別子": fname[2:5],
+            "識別子": frequency_key,
             "タスクID": task.task_id,
-            "見込み": int(row_000.iloc[0]["estimated_time"]),
+            "実績時間(分)": actual_average_minutes,
         })
 
-    # 各営業日に対して該当するデイリータスクの見込み時間を合算する
+    # 各未来日にデイリータスク負荷を展開
     records = []
     d = start_date
+
     while d <= end_date:
         if is_business_day(d):
             day_of_week = d.strftime("%a").capitalize()
-            day_of_month = f"M{d.day:02d}"
+
+            day_of_momth = f"M{d.day:02d}"
+
             for entry in daily_entries:
-                if entry["識別子"] in ("Day", day_of_week, day_of_month):
+                if entry["識別子"] in ("Day", day_of_week, day_of_momth):
                     records.append({
                         "日付": d,
                         "レイヤ": KIND_DAILY,
                         "種別": KIND_DAILY,
-                        "負荷(分)": float(entry["見込み"]),
+                        "負荷(分)": float(entry["実績時間(分)"]),
                         "タスクID": entry["タスクID"],
                     })
+
         d += timedelta(days=1)
 
     return pd.DataFrame(records)
-
 
 def build_whatif_blocks_df(whatif_items: list[dict], today: Optional[date] = None) -> pd.DataFrame:
     """What-if入力から仮想の〆切ブロック DataFrameを作成する
