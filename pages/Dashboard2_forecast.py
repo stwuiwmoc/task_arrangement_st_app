@@ -567,7 +567,7 @@ def render_whatif_input(today: date):
 
     st.markdown("##### What-if: 新規サブタスクを投入した場合の負荷を試算")
 
-    c1, c2, c3, c4, c5 = st.columns([3, 1, 1.5, 1.5, 1])
+    c1, c2, c3, c4, c5, c6 = st.columns([3, 1, 1.5, 0.3, 1.5, 1], vertical_alignment="center")
 
     with c1:
         new_name = st.text_input(
@@ -589,6 +589,17 @@ def render_whatif_input(today: date):
         )
 
     with c3:
+        new_start = st.date_input(
+            "開始日",
+            value=today + timedelta(days=1),
+            key="whatif_start",
+            label_visibility="collapsed",
+        )
+
+    with c4:
+        st.write("～")
+
+    with c5:
         new_deadline = st.date_input(
             "〆切",
             value=today + timedelta(days=14),
@@ -596,15 +607,7 @@ def render_whatif_input(today: date):
             label_visibility="collapsed",
         )
 
-    with c4:
-        new_start = st.date_input(
-            "開始日",
-            value=today,
-            key="whatif_start",
-            label_visibility="collapsed",
-        )
-
-    with c5:
+    with c6:
         if st.button("追加", key="whatif_add_btn", width="stretch"):
             if not new_name:
                 st.warning("名称は必須です。")
