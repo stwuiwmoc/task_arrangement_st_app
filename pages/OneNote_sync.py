@@ -9,19 +9,36 @@ import models.Task_definition as Task_def
 import services.A_task_identify as Output_A
 from sidebar import task_view
 
+
+def render_file_uploader(
+        title: str,
+        save_path: str,
+        ) -> None:
+    file_type = os.path.splitext(save_path)[1].lstrip(".")
+
+    st.markdown(f"#### {title}")
+    uploaded_file = st.file_uploader("ファイルアップロード", type=[file_type], label_visibility="collapsed")
+    if uploaded_file is not None:
+        # ファイルを保存（上書き）
+        with open(save_path, "wb") as f:
+            f.write(uploaded_file.getbuffer())
+        st.success(f"ファイルを {save_path} に保存しました。")
+
+
 if __name__ == "__main__":
     st.set_page_config(layout="wide")
     task_view.task_sidebar()
 
     # ファイルアップロード
-    st.markdown("#### OneNote同期用ファイルアップロード")
-    uploaded_file = st.file_uploader("ファイルアップロード", type=["txt"], label_visibility="collapsed")
-    if uploaded_file is not None:
-        # ファイルを保存（上書き）
-        save_path = os.path.join("data", "onenote_output.txt")
-        with open(save_path, "wb") as f:
-            f.write(uploaded_file.getbuffer())
-        st.success(f"ファイルを {save_path} に保存しました。")
+    render_file_uploader(
+        title="Outlook予定ファイルアップロード",
+        save_path=os.path.join("data", "outlook_calendar.ics"),
+    )
+
+    render_file_uploader(
+        title="OneNote同期用ファイルアップロード",
+        save_path=os.path.join("data", "onenote_output.txt"),
+    )
 
     st.markdown("#### OneNote同期判定")
 
