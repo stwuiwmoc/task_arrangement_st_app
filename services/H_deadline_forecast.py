@@ -6,11 +6,15 @@ G_dashboard_aggregation.py（過去実績の横断集計）と役割分担し、
 """
 import os
 import sys
-from datetime import date, datetime, timedelta
+from collections import defaultdict
+from datetime import date, datetime, time, timedelta
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 import jpholiday
 import pandas as pd
+import recurring_ical_events
+from icalendar import Calendar
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import models.Task_definition as Task_def
@@ -18,6 +22,19 @@ import services.G_dashboard_aggregation as Output_G
 
 # 所定労働時間（h/日）
 BASE_WORK_HOUR = 7.75
+
+# Outlookから出力したicsファイル
+OUTLOOK_ICS_PATH = os.path.join("data", "outlook_calendar.ics")
+
+# ダッシュボード上で使用するローカルタイムゾーン
+LOCAL_TIMEZONE = ZoneInfo("Asia/Tokyo")
+
+# 会議時間として控除するOutlookの予定区分
+MEETING_BUSY_STATUS = {
+    "BUSY",
+    "WORKINGELSEWHERE",
+    "OOF"
+}
 
 # 日次負荷の種別
 KIND_ALLOCATED = "按分"
@@ -264,6 +281,205 @@ def _assign_block_start_dates(blocks_df: pd.DataFrame, today: date) -> pd.DataFr
 # ------------------------------------------------------------------------------
 # 稼働可能時間の算出
 # ------------------------------------------------------------------------------
+def _to_local_datetime(value, is_end: bool = False) -> datetime:
+    """ICSの日付または日時をAsia/Tokyoのdatetimeに変換する
+
+    終日予定の日付型DTENDはRFC 5545条で終了日を含まないため、
+    呼び出し側では[start, end) の区間として扱う。
+    """
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=LOCAL_TIMEZONE)
+        return value.astimezone(LOCAL_TIMEZONE)
+
+    if isinstance(value, date):
+        return datetime.combine(value, time.min, tzinfo=LOCAL_TIMEZONE)
+
+    raise TypeError(f"未対応のICS日付形式です: {type(value)}")
+
+
+def _merge_intervals(intervals: list[tuple[datetime, datetime]],
+    ) -> list[tuple[datetime, datetime]]:
+    """重複または隣接する時間区間を結合する
+
+    Args:
+        intervals (list[tuple[datetime, datetime]]): 結合する時間区間のリスト
+
+    Returns:
+        list[tuple[datetime, datetime]]: 結合後の時間区間のリスト
+    """
+    if not intervals:
+        return []
+
+    sorted_intervals = sorted(intervals, key=lambda item: item[0])
+    merged = [sorted_intervals[0]]
+    for current_start, current_end in sorted_intervals[1:]:
+        previous_start, previous_end = merged[-1]
+        if current_start <= previous_end:
+            merged[-1] = (previous_start, max(previous_end, current_end))
+        else:
+            merged.append((current_start, current_end))
+    return merged
+
+
+def _split_interval_by_date(start_dt: datetime, end_dt: datetime,
+    ) -> list[tuple[date, datetime, datetime]]:
+    """複数日にまたがる予定を日付ごとの区間に分割する
+
+    Args:
+        start_dt (datetime): 開始日時
+        end_dt (datetime): 終了日時
+
+    Returns:
+        list[tuple[date, datetime, datetime]]: 日付、開始日時、終了日時のタプルのリスト
+    """
+    result = []
+    current_start = start_dt
+    while current_start < end_dt:
+        next_day = current_start.date() + timedelta(days=1)
+        day_end = datetime.combine(
+            next_day,
+            time.min,
+            tzinfo=current_start.tzinfo,
+        )
+        current_end = min(end_dt, day_end)
+        result.append((current_start.date(), current_start, current_end))
+        current_start = current_end
+    return result
+
+
+def load_outlook_meeting_deduction(
+        start_date: date,
+        end_date: date,
+        ics_path: str = OUTLOOK_ICS_PATH,
+    ) -> tuple[dict[date, float], dict]:
+    """Outlook icsから日付別の会議控除時間を取得する
+
+    控除対象
+        BUSY
+        WORKINGELSEWHERE
+        OOF
+    控除対象外
+        TENTATIVE
+        FREE
+        BUSYSTATUSが存在しない予定
+
+    重複予定は時間区間を結合して二重控除しない
+    対象区分の終日予定は、その日の稼働可能時間を0分にするため、
+    控除時間としてfloat("inf")を設定する。
+
+    Args:
+        start_date (date): 取得対象の開始日
+        end_date (date): 取得対象の終了日
+        ics_path (str, optional): Outlookのicsファイルのパス。デフォルトはOUTLOOK_ICS_PATH。
+
+    Returns:
+        tuple[dict[date, float], dict]: 日付別の会議控除時間(分)の辞書と、ICS読み込み情報
+    """
+    info = {
+        "path": ics_path,
+        "exists": os.path.exists(ics_path),
+        "event_count": 0,
+        "meeting_event_count": 0,
+        "coverage_start": None,
+        "coverage_end": None,
+        "error": None,
+    }
+
+    if not info["exists"]:
+        return {}, info
+
+    try:
+        with open(ics_path, "rb") as file:
+            calendar = Calendar.from_ical(file.read())
+
+        range_start = datetime.combine(
+            start_date, time.min, tzinfo=LOCAL_TIMEZONE)
+        range_end = datetime.combine(
+            end_date + timedelta(days=1), time.min, tzinfo=LOCAL_TIMEZONE)
+
+        # recurring_ical_eventsによりRRULE、RDATE、EXDATEを展開する
+        events = recurring_ical_events.of(calendar).between(range_start, range_end)
+
+        intervals_by_date = defaultdict(list)
+        all_day_dates = set()
+        occurring_dates = []
+
+        for event in events:
+            info["event_count"] += 1
+
+            busy_status = event.get("X-MICROSOFT-CDO-BUSYSTATUS", "").strip().upper()
+            if busy_status not in MEETING_BUSY_STATUS:
+                continue
+
+            dtstart_property = event.get("DTSTART")
+            dtend_property = event.get("DTEND")
+
+            if dtstart_property is None:
+                continue
+
+            raw_start = dtstart_property.dt
+
+            if dtend_property is not None:
+                raw_end = dtend_property.dt
+            elif isinstance(raw_start, date) and not isinstance(raw_start, datetime):
+                raw_end = raw_start + timedelta(days=1)
+            else:
+                # 終了時刻がない通常予定は、控除時間を確定できないため除外する
+                continue
+
+            start_dt = _to_local_datetime(raw_start)
+            end_dt = _to_local_datetime(raw_end, is_end=True)
+
+            if end_dt <= start_dt:
+                continue
+
+            clipped_start = max(start_dt, range_start)
+            clipped_end = min(end_dt, range_end)
+            if clipped_end <= clipped_start:
+                continue
+
+            info["meeting_event_count"] += 1
+
+            is_all_day = (
+                isinstance(raw_start, date) and not isinstance(raw_start, datetime)
+            )
+
+            for target_date, day_start, day_end in _split_interval_by_date(clipped_start, clipped_end):
+                occurring_dates.append(target_date)
+                if is_all_day:
+                    all_day_dates.add(target_date)
+
+                else:
+                    intervals_by_date[target_date].append((day_start, day_end))
+
+        deduction_by_date = {}
+
+        for d in all_day_dates:
+            deduction_by_date[d] = float("inf")
+
+        for d, intervals in intervals_by_date.items():
+            if d in all_day_dates:
+                continue
+
+            merged_intervals = _merge_intervals(intervals)
+            deduction_minutes = sum(
+                (end - start).total_seconds() / 60
+                for start, end in merged_intervals
+            )
+            deduction_by_date[d] = float(deduction_minutes)
+
+        if occurring_dates:
+            info["coverage_start"] = min(occurring_dates)
+            info["coverage_end"] = max(occurring_dates)
+
+        return deduction_by_date, info
+
+    except Exception as exc:
+        info["error"] = str(exc)
+        return {}, info
+
+
 def estimate_meeting_deduction_minutes(lookback_days: int = 30) -> float:
     """直近の工数実績から、1営業日あたりの会議・議論の平均時間を算出する
 
@@ -292,17 +508,24 @@ def build_capacity_df(
     end_date: date,
     overtime_hour: float = 0.0,
     meeting_deduction_minutes: float = 0.0,
+    meeting_deduction_by_date: Optional[dict[date, float]] = None,
     ) -> pd.DataFrame:
     """日次の稼働可能時間のDataFrameを作成する
 
-    稼働可能時間=(所定7.75h+残業設定h)*60-会議控除分
+    稼働可能時間=(所定7.75h+残業設定h)*60 - 日付別会議控除分
     土日祝は0分とする。
+
+    meeting_deduction_by_dateが指定された場合は日付別の控除時間を優先し、
+    指定されない場合はmeeting_deduction_minutesの固定値を使用する
 
     Args:
         start_date (date): 開始日
         end_date (date): 終了日
         overtime_hour (float, optional): 1日あたりの想定残業時間(h)
-        meeting_deduction_minutes (float, optional): 1日あたりの会議控除時間(分)
+        meeting_deduction_minutes (float, optional): 手動設定時の1日あたりの会議控除時間(分)
+        meeting_deduction_by_date (Optional[dict[date, float]], optional):
+            ICSから取得した日付別の会議控除時間(分)。
+            値がfloat("inf")の場合は終日予定としてその日の稼働可能時間を0分とする。
 
     Returns:
         pd.DataFrame: 日付, 稼働可能(分)の列を持つDataFrame
@@ -311,12 +534,24 @@ def build_capacity_df(
     d = start_date
     while d <= end_date:
         if is_business_day(d):
-            capacity = (BASE_WORK_HOUR + overtime_hour) * 60 - meeting_deduction_minutes
+            if meeting_deduction_by_date is not None:
+                daily_deduction = (
+                    meeting_deduction_by_date.get(d, 0.0)
+                )
+            else:
+                daily_deduction = meeting_deduction_minutes
+            if daily_deduction == float("inf"):
+                capacity = 0.0
+                display_deduction = (BASE_WORK_HOUR + overtime_hour) * 60
+            else:
+                capacity = (BASE_WORK_HOUR + overtime_hour) * 60 - daily_deduction
+                display_deduction = daily_deduction
             capacity = max(0.0, capacity)
         else:
             capacity = 0.0
+            display_deduction = 0.0
 
-        records.append({"日付": d, "稼働可能(分)": capacity})
+        records.append({"日付": d, "稼働可能(分)": capacity, "会議控除(分)": display_deduction})
         d += timedelta(days=1)
 
     return pd.DataFrame(records)
@@ -326,15 +561,17 @@ def get_daily_capacity_minutes(
     target_date: date,
     overtime_hour: float = 0.0,
     meeting_deduction_minutes: float = 0.0,
+    meeting_deduction_by_date: Optional[dict[date, float]] = None,
     ) -> float:
     """指定日の稼働可能時間(分)を返す
-
-    将来Outlookのicsカレンダー連携を実装する際は、本関数を差し替えることで対応する。
 
     Args:
         target_date (date): 対象日
         overtime_hour (float, optional): 1日あたりの想定残業時間 (h)
-        meeting_deduction_minutes (float, optional): 1日あたりの会議控除時間(分)
+        meeting_deduction_minutes (float, optional): 手動設定時の1日あたりの会議控除時間(分)
+        meeting_deduction_by_date (Optional[dict[date, float]], optional):
+            ICSから取得した日付別の会議控除時間(分)。
+            値がfloat("inf")の場合は終日予定としてその日の稼働可能時間を0分とする。
 
     Returns:
         float: 稼働可能時間(分)
@@ -342,7 +579,15 @@ def get_daily_capacity_minutes(
     if not is_business_day(target_date):
         return 0.0
 
-    return max(0.0, (BASE_WORK_HOUR + overtime_hour) * 60 - meeting_deduction_minutes)
+    if meeting_deduction_by_date is not None:
+        daily_deduction = meeting_deduction_by_date.get(target_date, 0.0)
+    else:
+        daily_deduction = meeting_deduction_minutes
+
+    if daily_deduction == float("inf"):
+        return 0.0
+
+    return max(0.0, (BASE_WORK_HOUR + overtime_hour) * 60 - daily_deduction)
 
 
 # ------------------------------------------------------------------------------

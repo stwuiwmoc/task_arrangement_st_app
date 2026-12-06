@@ -15,7 +15,7 @@ import services.H_deadline_forecast as Output_H
 from sidebar import task_view
 
 # 予測レンジのキーと日数のマッピング
-_HORIZON_DAYS = {"1M": 30, "3M": 90, "6M": 180}
+_HORIZON_DAYS = {"1M": 30, "2M": 60, "3M": 90, "6M": 180}
 
 # リスク区分ごとの配色
 _RISK_COLORS = {
@@ -33,7 +33,7 @@ def render_parameter_row() -> dict:
     """予測パラメータの入力欄を表示し、入力値を辞書で返す
 
     Returns:
-        dict: 予測レンジ・残業時間・会議控除・デイリー負荷の設定値
+        dict: 予測レンジ・残業時間・ICS会議控除・デイリー負荷の設定値
     """
     c1, c2= st.columns([2, 3])
 
@@ -41,7 +41,7 @@ def render_parameter_row() -> dict:
         c11, c12= st.columns([1, 1])
         with c11:
             horizon_key = st.selectbox(
-                "予測レンジ", list(_HORIZON_DAYS.keys()), index=0, key="forecast_horizon"
+                "予測レンジ", list(_HORIZON_DAYS.keys()), index=1, key="forecast_horizon"
             )
 
         with c12:
@@ -65,25 +65,45 @@ def render_parameter_row() -> dict:
             "デイリー負荷を含む", value=True, key="forecast_include_daily"
         )
 
-        meeting_deduction = Output_H.estimate_meeting_deduction_minutes(lookback_days=30)
-        auto_deduct = st.checkbox(
-            f"会議・議論を自動控除: **{meeting_deduction / 60:.1f} h/日**", value=True, key="forecast_auto_deduct"
-        )
-        if not auto_deduct:
-            meeting_deduction = st.number_input(
-                "会議控除(分/日)",
-                min_value=0.0,
-                max_value=480.0,
-                value=0.0,
-                step=15.0,
-                key="forecast_manual_deduct",
+        meeting_deduction = 0.0
+        meeting_deduction_by_date = None
+        ics_info = None
+
+        meeting_deduction_by_date, ics_info = (
+            Output_H.load_outlook_meeting_deduction(
+                start_date=start_date,
+                end_date=end_date,
             )
+        )
+
+        if not ics_info["exists"]:
+            st.warning("OutlookカレンダーのICSファイルが見つかりません。")
+
+        elif ics_info["error"]:
+            st.warning(
+                "Outlookカレンダーの読み込みに失敗しました"
+                f"{ics_info['error']}")
+
+        else:
+            coverage_start = ics_info["coverage_start"]
+            coverage_end = ics_info["coverage_end"]
+            st.write(
+                f"ics収録期間: {coverage_start:%Y-%m-%d} ～ {coverage_end:%Y-%m-%d}"
+            )
+
+            if coverage_start is None or coverage_end is None:
+                st.warning(
+                    "予測期間内に控除対象の予定がありません。"
+                    "この期間の会議控除は0分として計算します。"
+                )
 
 
     return {
         "horizon_key": horizon_key,
         "overtime_hour": overtime_hour,
         "meeting_deduction": meeting_deduction,
+        "meeting_deduction_by_date": meeting_deduction_by_date,
+        "ics_info": ics_info,
         "include_daily": include_daily,
         "start_date": start_date,
         "end_date": end_date
@@ -126,14 +146,66 @@ def render_kpi_cards(risk_df: pd.DataFrame, capacity_minutes: float, today: date
 # ------------------------------------------------------------------------------
 # Tab A: カレンダー
 # ------------------------------------------------------------------------------
-def render_calendar(blocks_df: pd.DataFrame, today: date):
+def _build_day_ratio_css(params: dict) -> str:
+    """日付マスを「会議控除:稼働可能」の比率で左右に色分けするCSSを生成する
+
+    BASE_WORK_HOUR+残業時間を100%とし、左側(グレー)をOutlook会議控除の割合、
+    右側(白)を稼働可能時間の割合とし、境界に幅1%の赤線を引く。
+    休日と、控除が100%以上の日は全面グレー(赤線なし)とする。
+    予測期間外の日付は色分けしない。
+
+    Args:
+        params (dict): render_parameter_rowの戻り値
+
+    Returns:
+        str: カレンダーに埋め込むCSS文字列
+    """
+    total_minutes = (Output_H.BASE_WORK_HOUR + params["overtime_hour"]) * 60
+    deduction_by_date = params["meeting_deduction_by_date"]
+    rules = []
+
+    d = params["start_date"]
+    while d <= params["end_date"]:
+        if not Output_H.is_business_day(d) or total_minutes <= 0:
+            ratio = 100.0
+        else:
+            if deduction_by_date is not None:
+                deduction = deduction_by_date.get(d, 0.0)
+            else:
+                deduction = params["meeting_deduction"]
+            ratio = min(100.0, max(0.0, deduction / total_minutes * 100))
+
+        # 全面グレーの日は境界がないため赤線を引かない
+        if ratio >= 100.0:
+            gradient = "#f0f0f0"
+        else:
+            line_start = max(0.0, ratio - 0.25)
+            line_end = min(100.0, ratio + 0.25)
+            gradient = (
+                f"linear-gradient(to right, #f0f0f0 {line_start:.1f}%,"
+                f" #e53935 {line_start:.1f}%, #e53935 {line_end:.1f}%,"
+                f" #ffffff {line_end:.1f}%)"
+            )
+
+        rules.append(
+            f'.fc .fc-daygrid-day[data-date="{d:%Y-%m-%d}"] {{'
+            f" background: {gradient}; }}"
+        )
+        d += timedelta(days=1)
+
+    return "\n".join(rules)
+
+
+def render_calendar(blocks_df: pd.DataFrame, today: date, params: dict):
     """streamlit-calendarで〆切・待機日カレンダーを表示する
 
     イベントをクリックすると、該当タスクをサイドバーの選択タスクに反映する。
+    日付マスはOutlook会議控除の割合で左右に色分けする。
 
     Args:
         blocks_df (pd.DataFrame): 〆切ブロックのDataFrame
         today (date): 基準日
+        params (dict): 予測パラメータ(render_parameter_rowの戻り値)
     """
     events = Output_H.build_calendar_events(
         blocks_df,
@@ -197,7 +269,7 @@ def render_calendar(blocks_df: pd.DataFrame, today: date):
                 white-space: normal;
                 overflow-wrap: anywhere;
             }
-        """,
+        """ + _build_day_ratio_css(params),
         callbacks=["eventClick"],
         key="forecast_calendar",
     )
@@ -448,22 +520,28 @@ def render_load_chart(
         fig.add_trace(
             go.Bar(
                 x=pivot_df.index,
-                y=pivot_df[layer] / 60,
+                y=pivot_df[layer],
                 name=layer,
                 marker_color=color_map.get(layer, "#78909c"),
-                hovertemplate="%{x|%Y-%m-%d}<br>" + f"{layer}: " + "%{y:.2f} h<extra></extra>",
+                hovertemplate="%{x|%Y-%m-%d}<br>" + f"{layer}: " + "%{y:.0f} 分<extra></extra>",
             )
         )
 
     # 稼働可能時間のライン
+    capacity_customdata = None
+    if "会議控除(分)" in capacity_df.columns:
+        capacity_customdata = (capacity_df[["会議控除(分)"]].values)
+
     fig.add_trace(
         go.Scatter(
             x=capacity_df["日付"],
-            y=capacity_df["稼働可能(分)"] / 60,
+            y=capacity_df["稼働可能(分)"],
             mode="lines",
             name="稼働可能時間",
             line=dict(color="#212121", width=2, dash="dash"),
-            hovertemplate="%{x|%Y-%m-%d}<br>稼働可能: %{y:.2f} h<extra></extra>",
+            customdata=capacity_customdata,
+            hovertemplate=(
+                "%{x|%Y-%m-%d}<br>稼働可能: %{y:.0f} 分<br>会議控除: %{customdata[0]:.0f} 分<extra></extra>"),
         )
     )
 
@@ -472,12 +550,12 @@ def render_load_chart(
         fig.add_trace(
             go.Scatter(
                 x=whatif_total_df["日付"],
-                y=whatif_total_df["負荷(分)"] / 60,
+                y=whatif_total_df["負荷(分)"],
                 mode="lines+markers",
                 name="What-if適用後合計",
                 line=dict(color="#1565c0", width=2),
                 marker=dict(size=4),
-                hovertemplate="%{x|%Y-%m-%d}<br>What-if後: %{y:.2f} h<extra></extra>",
+                hovertemplate="%{x|%Y-%m-%d}<br>What-if後: %{y:.0f} 分<extra></extra>",
             )
         )
 
@@ -497,7 +575,7 @@ def render_load_chart(
         barmode="stack",
         title="日次負荷推移 (〆切までの営業日で均等按分)",
         xaxis_title="日付",
-        yaxis_title="負荷(h)",
+        yaxis_title="負荷(分)",
         height=560,
         hovermode="x unified",
         legend_title="レイヤ",
@@ -668,10 +746,14 @@ if __name__ == "__main__":
             st.stop()
 
         # 稼働可能時間とリスクの算出
+        capacity_target_date = today
+        while not Output_H.is_business_day(capacity_target_date):
+            capacity_target_date += timedelta(days=1)
         capacity_minutes = Output_H.get_daily_capacity_minutes(
-            today if Output_H.is_business_day(today) else today + timedelta(days=1),
+            capacity_target_date,
             overtime_hour=params["overtime_hour"],
             meeting_deduction_minutes=params["meeting_deduction"],
+            meeting_deduction_by_date=params["meeting_deduction_by_date"],
         )
 
         risk_df = Output_H.build_risk_df(blocks_df, capacity_minutes, today=today)
@@ -683,7 +765,7 @@ if __name__ == "__main__":
     tab_a, tab_b, tab_c = st.tabs(["カレンダー", "直近アラート", "負荷推移・What-if"])
 
     with tab_a:
-        render_calendar(blocks_df, today)
+        render_calendar(blocks_df, today, params)
 
         st.markdown("##### 〆切リスク一覧 (行クリックでサイドバーに反映)")
         render_risk_table(risk_df)
@@ -710,6 +792,7 @@ if __name__ == "__main__":
             params["end_date"],
             overtime_hour=params["overtime_hour"],
             meeting_deduction_minutes=params["meeting_deduction"],
+            meeting_deduction_by_date=params["meeting_deduction_by_date"],
         )
 
         total_df = Output_H.summarize_daily_total(load_df, capacity_df)
