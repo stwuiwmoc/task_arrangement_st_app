@@ -146,14 +146,66 @@ def render_kpi_cards(risk_df: pd.DataFrame, capacity_minutes: float, today: date
 # ------------------------------------------------------------------------------
 # Tab A: カレンダー
 # ------------------------------------------------------------------------------
-def render_calendar(blocks_df: pd.DataFrame, today: date):
+def _build_day_ratio_css(params: dict) -> str:
+    """日付マスを「会議控除:稼働可能」の比率で左右に色分けするCSSを生成する
+
+    BASE_WORK_HOUR+残業時間を100%とし、左側(グレー)をOutlook会議控除の割合、
+    右側(白)を稼働可能時間の割合とし、境界に幅1%の赤線を引く。
+    休日と、控除が100%以上の日は全面グレー(赤線なし)とする。
+    予測期間外の日付は色分けしない。
+
+    Args:
+        params (dict): render_parameter_rowの戻り値
+
+    Returns:
+        str: カレンダーに埋め込むCSS文字列
+    """
+    total_minutes = (Output_H.BASE_WORK_HOUR + params["overtime_hour"]) * 60
+    deduction_by_date = params["meeting_deduction_by_date"]
+    rules = []
+
+    d = params["start_date"]
+    while d <= params["end_date"]:
+        if not Output_H.is_business_day(d) or total_minutes <= 0:
+            ratio = 100.0
+        else:
+            if deduction_by_date is not None:
+                deduction = deduction_by_date.get(d, 0.0)
+            else:
+                deduction = params["meeting_deduction"]
+            ratio = min(100.0, max(0.0, deduction / total_minutes * 100))
+
+        # 全面グレーの日は境界がないため赤線を引かない
+        if ratio >= 100.0:
+            gradient = "#f0f0f0"
+        else:
+            line_start = max(0.0, ratio - 0.25)
+            line_end = min(100.0, ratio + 0.25)
+            gradient = (
+                f"linear-gradient(to right, #f0f0f0 {line_start:.1f}%,"
+                f" #e53935 {line_start:.1f}%, #e53935 {line_end:.1f}%,"
+                f" #ffffff {line_end:.1f}%)"
+            )
+
+        rules.append(
+            f'.fc .fc-daygrid-day[data-date="{d:%Y-%m-%d}"] {{'
+            f" background: {gradient}; }}"
+        )
+        d += timedelta(days=1)
+
+    return "\n".join(rules)
+
+
+def render_calendar(blocks_df: pd.DataFrame, today: date, params: dict):
     """streamlit-calendarで〆切・待機日カレンダーを表示する
 
     イベントをクリックすると、該当タスクをサイドバーの選択タスクに反映する。
+    日付マスはOutlook会議控除の割合で左右に色分けする。
 
     Args:
         blocks_df (pd.DataFrame): 〆切ブロックのDataFrame
         today (date): 基準日
+        params (dict): 予測パラメータ(render_parameter_rowの戻り値)
     """
     events = Output_H.build_calendar_events(
         blocks_df,
@@ -217,7 +269,7 @@ def render_calendar(blocks_df: pd.DataFrame, today: date):
                 white-space: normal;
                 overflow-wrap: anywhere;
             }
-        """,
+        """ + _build_day_ratio_css(params),
         callbacks=["eventClick"],
         key="forecast_calendar",
     )
@@ -713,7 +765,7 @@ if __name__ == "__main__":
     tab_a, tab_b, tab_c = st.tabs(["カレンダー", "直近アラート", "負荷推移・What-if"])
 
     with tab_a:
-        render_calendar(blocks_df, today)
+        render_calendar(blocks_df, today, params)
 
         st.markdown("##### 〆切リスク一覧 (行クリックでサイドバーに反映)")
         render_risk_table(risk_df)
